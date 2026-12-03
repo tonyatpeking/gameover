@@ -1,4 +1,5 @@
 import sys
+import subprocess
 from textual.app import App, ComposeResult
 from textual.widgets import Static, Button, Label, RichLog, Pretty, TextArea
 from textual.containers import Grid, Horizontal, Vertical
@@ -31,8 +32,14 @@ class KeyboardUI(App):
         self.pretty_box = None
         self.pretty_data = {}
         self.text_area = None
+        self.derp_status = None
         key_type_and_content = parse_keyboard_layout(large)
         with Vertical(id="main-container"):
+            with Horizontal(id="controls"):
+                self.derp_button = Button("Toggle Force DERP", id="derp-toggle", variant="primary")
+                yield self.derp_button
+                self.derp_status = Static("DERP: checking...", id="derp-status")
+                yield self.derp_status
             with Grid(id="keyboard-grid"):
                 for key_type, key_content in key_type_and_content:
                     if key_type == "long-bottom":
@@ -58,6 +65,86 @@ class KeyboardUI(App):
         assert self.logger
         sys.stdout = StdoutRedirector(self.logger)
         sys.stderr = StdoutRedirector(self.logger)
+        self.update_derp_status()
+        self.set_interval(5, self.update_derp_status)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "derp-toggle":
+            self.toggle_force_derp()
+
+    def get_force_derp_status(self) -> bool:
+        try:
+            result = subprocess.run(
+                ["powershell", "-Command", 
+                 "if (Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tailscale' -Name Environment -ErrorAction SilentlyContinue) { "
+                 "$env = Get-ItemPropertyValue -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tailscale' -Name Environment; "
+                 "if ($env -contains 'TS_DEBUG_ALWAYS_USE_DERP=true') { 'ON' } else { 'OFF' } } else { 'OFF' }"],
+                capture_output=True, text=True, timeout=10
+            )
+            return "ON" in result.stdout
+        except Exception as e:
+            print(f"Error checking DERP status: {e}")
+            return False
+
+    def update_derp_status(self):
+        is_on = self.get_force_derp_status()
+        status_text = "Force DERP: ON" if is_on else "Force DERP: OFF"
+        if self.derp_status:
+            self.derp_status.update(status_text)
+        # Also update pretty box with tailscale info
+        self.update_tailscale_info()
+
+    def update_tailscale_info(self):
+        try:
+            result = subprocess.run(
+                ["tailscale", "status"],
+                capture_output=True, text=True, timeout=5
+            )
+            # Extract key lines
+            lines = result.stdout.splitlines()
+            desktop_line = next((l for l in lines if "desktop" in l and "100.81.187.123" in l), "desktop: unknown")
+            bwg_line = next((l for l in lines if "bwg" in l), "bwg: unknown")
+            self.set_pretty_data("desktop", desktop_line.strip())
+            self.set_pretty_data("bwg", bwg_line.strip())
+        except Exception as e:
+            self.set_pretty_data("tailscale", f"error: {e}")
+
+    def toggle_force_derp(self):
+        is_on = self.get_force_derp_status()
+        try:
+            if is_on:
+                # Turn off
+                ps = '''
+$reg = "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tailscale"
+$cur = @(Get-ItemPropertyValue -Path $reg -Name Environment -ErrorAction SilentlyContinue)
+$new = $cur | Where-Object { $_ -ne "TS_DEBUG_ALWAYS_USE_DERP=true" }
+Set-ItemProperty -Path $reg -Name Environment -Value $new
+Get-Process -Name "tailscaled","tailscale-ipn" -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Seconds 2
+Start-Service Tailscale
+'''
+            else:
+                # Turn on
+                ps = '''
+$reg = "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tailscale"
+$val = "TS_DEBUG_ALWAYS_USE_DERP=true"
+if (Get-ItemProperty -Path $reg -Name Environment -ErrorAction SilentlyContinue) {
+  $cur = @(Get-ItemPropertyValue -Path $reg -Name Environment)
+  if ($cur -notcontains $val) {
+    Set-ItemProperty -Path $reg -Name Environment -Value ($cur + $val)
+  }
+} else {
+  New-ItemProperty -Path $reg -Name Environment -Value $val -PropertyType MultiString
+}
+Get-Process -Name "tailscaled","tailscale-ipn" -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Seconds 2
+Start-Service Tailscale
+'''
+            subprocess.run(["powershell", "-Command", ps], timeout=30)
+            self.update_derp_status()
+            print("Force DERP toggled")
+        except Exception as e:
+            print(f"Error toggling DERP: {e}")
 
     def set_pretty_data(self, key, value):
         self.pretty_data[key] = value
